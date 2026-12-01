@@ -1,0 +1,23 @@
+# LaTeX build artifacts
+*.aux
+*.log
+*.out
+*.bbl
+*.blg
+*.toc
+*.synctex.gz
+*.fdb_latexmk
+*.fls
+*.pdf
+
+# Packaging artifacts / extracted copies
+*.zip
+navila_paper_v*/
+
+# Local backups (not part of the paper source)
+backup_v2/
+backup_fail_v4/
+backup_meshes_v4/
+
+# internal planning note (not part of the paper experiments)
+PAPER_PLAN.md

@@ -1,0 +1,489 @@
+% =====================================================================
+% Perceptually Grounded Chain-of-Navigation for RGB-only VLN
+% IEEEtran conference, two-column. Compile on Overleaf (IEEEtran available).
+% 미해결 항목은 PAPER_TODO.md, 근거는 PAPER_EVIDENCE.md 에서 관리.
+% =====================================================================
+\documentclass[conference]{IEEEtran}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{amsmath,amssymb}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc}
+\usepackage{pgfplots}\pgfplotsset{compat=1.17}\usepgfplotslibrary{groupplots}
+% Shared, lightweight academic style for the results panels
+\pgfplotsset{resultaxis/.style={
+  font=\footnotesize,
+  clip=false,
+  axis lines=left,
+  axis line style={cText!45,line width=0.5pt},
+  tick style={cText!45,line width=0.4pt},
+  tick align=outside,
+  label style={font=\footnotesize,text=cText},
+  title style={font=\small,text=cText},
+  tick label style={text=cText},
+  major grid style={cGrid,line width=0.5pt},
+}}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{xcolor}
+\usepackage{cite}
+\usepackage{dblfloatfix}   % correct ordering/placement of full-width (figure*) floats in IEEEtran
+\usepackage{balance}       % balance the final (reference) columns
+\usepackage[hidelinks]{hyperref}
+\widowpenalty=10000        % discourage single orphaned lines at column/page breaks
+\clubpenalty=10000
+
+\definecolor{propblue}{RGB}{30,90,170}
+% ---- Consistent figure palette (architecture + results) ----
+\definecolor{planBlue}{HTML}{4477AA}   % high-level planning
+\definecolor{execTeal}{HTML}{338877}   % navigation execution
+\definecolor{fbOrange}{HTML}{CC7733}   % perceptually grounded feedback
+\definecolor{cBaseline}{HTML}{9CA3AF}  % baseline bars
+\definecolor{cPlan}{HTML}{4477AA}      % planning intervention
+\definecolor{cPos}{HTML}{228833}       % positive change
+\definecolor{cNeg}{HTML}{CC6677}       % negative change
+\definecolor{cAccent}{HTML}{EE7733}    % accent / extrema
+\definecolor{cGrid}{HTML}{E5E7EB}      % grid lines
+\definecolor{cText}{HTML}{263238}      % text / bar outline
+
+\begin{document}
+
+\title{Perceptually Grounded Chain-of-Navigation for RGB-only Vision-Language
+Navigation: Design-Space Exploration and Interim Findings}
+\author{\IEEEauthorblockN{Kwon Soon Beom\quad Nuri Kim\textsuperscript{*}}
+\IEEEauthorblockA{Department of Electronic Engineering, Jeonbuk National University\\
+nurilabjbnu@gmail.com,\quad nuri.kim@jbnu.ac.kr\\
+\textsuperscript{*}Corresponding author}}
+\maketitle
+
+\begin{abstract}
+Vision-language navigation policies are trained on fixed environments, yet real deployments change. We study
+whether an RGB-only policy, NaVILA, reaches language-specified goals when a new obstacle is inserted along
+the path, and why planning-level interventions fail to help. Holding geometry, placement, and traversability
+fixed and varying only obstacle appearance, navigation success increases substantially from 7.7\% for a black
+box to 18.7\% for a mid-gray box (exact McNemar, $p{=}0.0063$); across object meshes, which differ in both
+shape and appearance, success ranges from 3.3\% to 51.6\%. The effect of planning-level interventions depends
+on the obstacle condition: within the mid-gray and cabinet conditions the interventions we evaluate do not
+exceed their matched baseline, whereas on the lowest-baseline black box several interventions recover a few
+points above it. Qualitative inspection reveals cases of premature, voluntary termination in plausible but
+incorrect locations. These results indicate that sensitivity to obstacle appearance is an important limitation
+of RGB-only navigation under environmental change, motivating perceptually grounded subgoal revision:
+identifying landmarks from the current observation and generating scene-conditioned subgoals rather than
+segmenting the instruction text. We describe this design and its implementation status and make no performance
+claim for it.
+\end{abstract}
+\begin{IEEEkeywords}
+vision-language navigation, RGB-only policy, environmental change, perception, chain-of-navigation.
+\end{IEEEkeywords}
+
+% =====================================================================
+\section{Introduction}
+Vision-and-Language Navigation (VLN) requires an agent to reach a goal specified in natural language from
+onboard visual observations. We study the continuous, RGB-only setting, in which a policy perceives only a
+monocular image stream and acts without a map or depth sensor. This setting suits low-cost robots but is brittle when
+the environment changes after training (Fig.~\ref{fig:teaser}).
+
+\begin{figure}[t]
+\centering
+{\footnotesize\itshape ``Exit the bedroom and turn left. Walk straight passing the gray couch and stop near
+the rug.''}\\[3pt]
+\includegraphics[width=0.31\linewidth]{figures/t_clean_12.jpg}\hfill
+\includegraphics[width=0.31\linewidth]{figures/t_clean_50.jpg}\hfill
+\includegraphics[width=0.31\linewidth]{figures/t_clean_90.jpg}\\
+{\footnotesize (a) Obstacle-free: start $\rightarrow$ en route $\rightarrow$ reaches the goal (success).}\\[4pt]
+\includegraphics[width=0.31\linewidth]{figures/t_obst_12.jpg}\hfill
+\includegraphics[width=0.31\linewidth]{figures/t_obst_50.jpg}\hfill
+\includegraphics[width=0.31\linewidth]{figures/t_obst_90.jpg}\\
+{\footnotesize (b) Same instruction, obstacle inserted: the agent stops early in the wrong place (failure).}
+\caption{One episode under environmental change (RGB observations from the Habitat simulator). With geometry
+fixed, the same policy and instruction succeed without the obstacle (a) but fail with it (b), terminating
+prematurely.}
+\label{fig:teaser}
+\end{figure}
+
+Environments change: furniture moves and new obstacles appear after a policy is deployed. A policy that
+succeeds on a static benchmark but fails when a box blocks its path is of limited practical use. We ask how
+an RGB-only policy can remain robust when a new obstacle is inserted along its route.
+
+Planning-level interventions on a frozen policy provide limited robustness, and their effect depends on the
+obstacle condition. Taking NaVILA~\cite{navila}, we augment it with external planners that inject observations,
+rewrite instructions, or chain sub-instructions. Within the mid-gray and cabinet conditions none of these
+exceeds its matched baseline; only on the lowest-baseline black box, whose baseline is near the floor, do a few
+recover a small margin.
+
+Obstacle appearance is strongly associated with success. With geometry fixed, changing only obstacle
+appearance more than doubles success (7.7\% to 18.7\%; $p{=}0.0063$), and obstacle identity moves it from
+3.3\% to 51.6\%; qualitatively, many failures take the form of premature, voluntary termination. These
+observations motivate generating subgoals from what the agent currently sees.
+
+\textbf{Contribution.} This paper's central contribution is evidence that RGB-only navigation under
+environmental change is strongly sensitive to obstacle appearance, and that the planner--policy interventions
+we evaluate do not overcome this within a fixed appearance condition. We support it with (i) a per-condition
+analysis of planner--policy fusion, (ii) a controlled study of obstacle appearance under fixed geometry, and
+(iii) a failure-mode analysis. Motivated by these, we describe a perceptually grounded chain-of-navigation
+design (Fig.~\ref{fig:arch}); it is under development and we make no performance claim for it.
+
+% =====================================================================
+\section{Related Work}
+\subsection{Vision-and-Language Navigation}
+VLN follows natural-language route instructions, with benchmarks such as R2R~\cite{r2r} and the multilingual
+RxR~\cite{rxr}. VLN-CE moves from discrete graphs to continuous control~\cite{vlnce}, which we adopt. Our
+focus is robustness to environmental change, not a new benchmark.
+
+\subsection{Vision-Language-Action Navigation Policies}
+Recent Vision-Language-Action (VLA) policies act from egocentric images: NaVid plans the next step from
+video~\cite{navid}, and NaVILA couples a VLA model with a low-level controller for legged
+navigation~\cite{navila}. We treat such an RGB-only policy as fixed and ask why it fails under change.
+
+\subsection{Modular Planning and Environmental Changes}
+A complementary line separates planning from execution; InstructNav's dynamic chain-of-navigation (DCoN)
+updates an action and landmark per decision step~\cite{instructnav}. Prior chaining segments the instruction
+in advance, whereas we generate subgoals from the current observation and revise on change. We reuse DCoN as
+a component, not as a contribution; our focus is its coupling with an RGB-only policy and change-triggered
+revision. Our contribution here is diagnostic: for a fixed RGB-only policy under environmental change, success
+is strongly sensitive to obstacle appearance, and text-level planning interventions do not overcome this.
+
+% =====================================================================
+\section{Methodology}
+\subsection{Problem Formulation and Method Overview}
+An episode provides an instruction $I$ and an initial pose in a continuous environment. At each step $t$ the
+agent receives a monocular RGB observation $o_t$ and selects a mid-level action
+$a_t\in\{\textsc{forward},\textsc{left},\textsc{right},\textsc{stop}\}$; the episode succeeds if it stops
+within $d_s{=}3.0$~m of the goal. We report success rate (SR), SPL, and nDTW. The natural remedy---intervening
+on a frozen policy from outside---often fails to recover the goal when the policy misperceives the scene
+(Section~\ref{sec:fusion}). We instead ground subgoals in the current observation: a planner identifies landmarks from the current image and emits a
+scene-conditioned subgoal, and revises the remaining subgoals when the environment changes
+(Fig.~\ref{fig:arch}).
+
+\begin{figure*}[!tb]
+\centering
+\begin{tikzpicture}[font=\footnotesize,>={Stealth[length=2.2mm]},
+  box/.style={rounded corners,align=center,minimum width=26mm,minimum height=8.5mm,inner sep=2pt},
+  pEx/.style={box,draw=planBlue,line width=0.6pt,fill=white},
+  pPr/.style={box,draw=planBlue,line width=1pt,fill=planBlue!14},
+  eEx/.style={box,draw=execTeal,line width=0.6pt,fill=white},
+  fPr/.style={box,draw=fbOrange,line width=1pt,fill=fbOrange!16},
+  fNe/.style={box,draw=fbOrange,line width=1pt,dashed,fill=fbOrange!9},
+  io/.style={align=center,inner sep=1pt},
+  flow/.style={->,thick,draw=cText},
+  lbl/.style={font=\scriptsize,inner sep=1.5pt,fill=white},
+  sw/.style={draw=cText!70,rounded corners=1pt,minimum width=5mm,minimum height=3.2mm,inner sep=0pt}]
+% ---- Left inputs ----
+\node[io] (rgbimg) {\includegraphics[width=20mm]{figures/t_obst_50.jpg}\\[1pt]\textbf{Current RGB}\\ observation $o_t$};
+\node[io,below=11mm of rgbimg] (instr) {\textit{``Exit the bedroom}\\\textit{and turn left\dots''}\\[1pt]\textbf{Navigation}\\\textbf{Instruction}};
+% ---- Planning (blue) ----
+\node[pPr,right=15mm of rgbimg] (det) {Landmark\\ Detection};
+\node[pEx,below=6mm of det] (dcon) {DCoN Planner\\ {\scriptsize reason, action, landmark}};
+\node[pPr,below=6mm of dcon] (subg) {Scene-conditioned\\ Subgoal Generation};
+% ---- Execution (teal) ----
+\node[eEx,right=22mm of dcon] (pol) {Frozen NaVILA\\ Policy};
+\node[eEx,below=11mm of pol] (hab) {Habitat\\ Environment};
+% ---- Feedback (orange, bottom band) ----
+\node[fNe,below=13mm of subg] (rev) {Dynamic Subgoal\\ Revision};
+\node[fNe,right=8mm of rev] (chg) {Environmental\\ Change Detection};
+\node[fPr,right=8mm of chg] (ver) {Landmark\\ Verification};
+% ---- Region backgrounds ----
+\begin{scope}[on background layer]
+\node[rounded corners,fill=planBlue!5,draw=planBlue!35,inner sep=3mm,fit=(det)(dcon)(subg),
+  label={[font=\small\bfseries,text=planBlue]above:High-level Planning}] {};
+\node[rounded corners,fill=execTeal!6,draw=execTeal!45,inner sep=3mm,fit=(pol)(hab),
+  label={[font=\small\bfseries,text=execTeal]above:Navigation Execution}] {};
+\node[rounded corners,fill=fbOrange!5,draw=fbOrange!45,inner sep=3mm,fit=(rev)(chg)(ver),
+  label={[font=\small\bfseries,text=fbOrange!80!black]below:Perceptually Grounded Feedback}] {};
+\end{scope}
+% ---- Data flow (orthogonal where possible, labels off the line) ----
+\draw[flow] (rgbimg.east) -- node[lbl,above]{current} (det.west);
+\draw[flow] (instr.east) -- (dcon.west);
+\draw[flow] (det.south) -- (dcon.north);
+\draw[flow] (dcon.south) -- (subg.north);
+\draw[flow] (subg.east) -- node[lbl,above,pos=0.55]{subgoal} (pol.west);
+\draw[flow] ([xshift=4mm]pol.south) -- node[lbl,right]{action} ([xshift=4mm]hab.north);
+\draw[flow] ([xshift=-4mm]hab.north) -- node[lbl,left]{RGB history $o_{\le t}$} ([xshift=-4mm]pol.south);
+\draw[flow] (hab.south) -- node[lbl,right]{observation} (ver.north);
+\draw[flow] (ver.west) -- (chg.east);
+\draw[flow] (chg.west) -- (rev.east);
+\draw[flow,dashed] (rev.north) -- node[lbl,left]{replan} (subg.south);
+% ---- Legend (status), own line at the bottom ----
+\node[sw,fill=white,anchor=west] (s1) at ([yshift=-4.5mm]current bounding box.south west) {};
+\node[anchor=west,font=\scriptsize,right=1mm of s1] (t1) {Existing component};
+\node[sw,fill=gray!22,anchor=west,right=5mm of t1] (s2) {};
+\node[anchor=west,font=\scriptsize,right=1mm of s2] (t2) {Proposed component};
+\node[sw,dashed,fill=gray!12,anchor=west,right=5mm of t2] (s3) {};
+\node[anchor=west,font=\scriptsize,right=1mm of s3] (t3) {Not yet evaluated};
+\end{tikzpicture}
+\caption{System architecture and data flow. Three stages are distinguished by color. \textbf{High-level
+planning} (blue) detects landmarks in the current RGB observation and runs a DCoN planner to emit a
+scene-conditioned subgoal. \textbf{Navigation execution} (teal) passes the subgoal and the RGB observation
+history to the frozen NaVILA policy, whose actions drive the Habitat environment. \textbf{Perceptually
+grounded feedback} (orange) verifies landmark completion, detects environmental change, and revises the
+remaining subgoals. Border and fill encode implementation status (legend): the DCoN planner, NaVILA policy,
+and Habitat environment are existing components; landmark detection, scene-conditioned subgoal generation, and
+landmark verification are proposed; environmental change detection and dynamic subgoal revision are
+implemented but not yet evaluated for navigation performance. RGB observations originate from the Habitat
+environment; the loop is shown as designed and is not claimed to be performance-validated end-to-end.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Planner--Policy Fusion}\label{sec:fusion-method}
+A fusion method augments the policy $\pi$ at its input or output without adding a new sensing modality:
+observation injection augments $o_t$; LoRA~\cite{lora} adaptation updates a small set of policy weights (so
+these variants are not fully frozen, unlike the others); VLM-based correction regenerates a corrective
+instruction for the policy; and text-level chaining replaces $I$ with precomputed sub-instructions. All keep
+the policy RGB-only and leave its visual input pathway unchanged, which is why, when the policy misperceives
+the scene, these interventions seldom recover the goal within a fixed appearance condition
+(Section~\ref{sec:fusion}).
+
+\subsection{Perceptually Grounded Subgoal Generation}
+We generate subgoals from the current observation. A detector yields $O_t{=}\mathrm{Det}(o_t)$. Following
+DCoN~\cite{instructnav}, the planner maps the instruction, a running summary $S_{t-1}$, and $O_t$ to
+\begin{equation}
+(r_t,A_t,L_t,F_t)=P(I,S_{t-1},O_t),\quad S_t=S_{t-1}\oplus(A_t\text{-}L_t),
+\end{equation}
+with reason $r_t$, action $A_t$, landmark $L_t$, and flag $F_t$. The subgoal $g_t=\rho(I,A_t,L_t)$ is executed
+by the policy, $a_t=\pi(g_t,o_t,o_{<t})$. The planner uses only text and detected objects, so subgoals are
+grounded in the current view rather than in a precomputed segmentation.
+
+\subsection{Dynamic Subgoal Revision}\label{sec:dynamic}
+On a stop action a verifier checks $v_t=V(o_t,L_t)\in\{0,1\}$: a positive check advances (or terminates if
+$F_t$), a negative returns control to the planner. A change signal
+$c_t=\mathbf{1}[\text{forward stalls}\lor\text{collision repeats}\lor L_t\text{ unseen}]$ triggers re-planning
+(Algorithm~\ref{alg:loop}). The stall and collision signals are read from the action/execution interface and
+require neither a map nor a depth sensor, preserving the RGB-only setting. The intended contribution is the
+closed loop coupling an observation-grounded planner with an RGB-only policy; the planner is reused from prior
+work. This loop is implemented but, as noted in the design status (Fig.~\ref{fig:arch}), its detector is not
+yet connected and the loop is not yet evaluated for navigation performance.
+
+\begin{algorithm}[t]
+\caption{Perceptually grounded chain-of-navigation (one episode).}\label{alg:loop}
+\begin{algorithmic}[1]
+\State $S\gets\varnothing$; reset $\pi$, env; observe $o$
+\Repeat
+  \State $O\gets\mathrm{Det}(o)$; $(r,A,L,F)\gets P(I,S,O)$; $S\gets S\oplus(A\text{-}L)$; $g\gets\rho(I,A,L)$
+  \Repeat
+    \State $a\gets\pi(g,o,o_{<})$; $o\gets$ env.step$(a)$
+    \If{$a{=}\textsc{stop}$} $v\gets V(o,L)$; \textbf{break if} $v{=}1$ \EndIf
+  \Until{change $c{=}1$ or step budget}
+\Until{$F{=}\text{true}$}
+\end{algorithmic}
+\end{algorithm}
+
+% =====================================================================
+\section{Experiments}
+\subsection{Setup}\label{sec:setup}
+We evaluate on R2R VLN-CE (val\_unseen) with a static box ($0.4{\times}1.2{\times}0.4$~m) inserted along the
+reference path, holding geometry, placement, and traversability fixed across compared methods. Appearance and
+mesh studies use a 91-episode subset in which the obstacle blocks the path; a 500-episode set is reported for
+the baseline. The two scales are not comparable and are never merged. Further details are in the Appendix.
+
+\subsection{Baseline Performance}
+On the 500-episode set the unmodified policy reaches 19.80\% SR, and an obstacle-aware prompt 20.80\% (exact
+McNemar, $p{=}0.661$, not significant; Table~\ref{tab:baseline}). On the 91-episode subset the black-box
+baseline reaches 7.7\%, far below obstacle-free navigation on the same episodes ($\approx$58\%), confirming
+that the inserted obstacle drives most failures.
+
+\begin{table}[t]
+\centering\caption{Baseline performance. The obstacle-aware prompt is not significantly better than the
+baseline (exact McNemar, $p{=}0.661$). The two panels use different episode subsets and are not comparable.}
+\label{tab:baseline}
+\begin{tabular}{llcc}
+\toprule
+\multicolumn{2}{l}{\emph{(a) 500 episodes}} & SR (\%) & nDTW \\
+\midrule
+\multicolumn{2}{l}{Base (NaVILA)~\cite{navila}} & 19.80 & 43.55 \\
+\multicolumn{2}{l}{Obstacle-aware prompt}       & 20.80 & 41.62 \\
+\midrule
+\multicolumn{2}{l}{\emph{(b) 91-episode subset}} & \multicolumn{2}{c}{SR (\%)} \\
+\midrule
+\multicolumn{2}{l}{Base (black box)}    & \multicolumn{2}{c}{7.7} \\
+\multicolumn{2}{l}{Obstacle-free}       & \multicolumn{2}{c}{$\approx$58} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Obstacle appearance sensitivity on the 91-episode subset: varying only obstacle color under matched
+geometry, placement, and traversability. The black-to-mid-gray increase is significant (exact McNemar, paired
+$n{=}91$, $p{=}0.0063$). The unverified light-gray condition is excluded.}
+\label{tab:appear}
+\begin{tabular}{lccc}
+\toprule
+Obstacle & Success count & SR (\%) & $\Delta$ SR (pp) \\
+\midrule
+Black box    & 7/91  & 7.7           & --      \\
+Mid-gray box & 17/91 & \textbf{18.7} & $+11.0$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Planner--policy fusion by obstacle condition (91-episode subset). Each method is compared to its
+matched-condition baseline; baselines are not mixed across conditions. The best SR within each condition is
+in bold.}
+\label{tab:fusion}
+\small
+\begin{tabular}{llcc}
+\toprule
+Condition & Method & SR (\%) & $\Delta$ SR (pp) \\
+\midrule
+\multirow{4}{*}{Black box}
+  & Baseline        & 7.7           & --      \\
+  & G3-C prefix     & \textbf{14.3} & $+6.6$  \\
+  & BEACON escape   & 12.1          & $+4.4$  \\
+  & Combined        & 9.9           & $+2.2$  \\
+\addlinespace
+\multirow{4}{*}{Mid-gray box}
+  & Baseline        & \textbf{18.7} & --      \\
+  & VLM correction  & 16.5          & $-2.2$  \\
+  & Chain keep      & 12.1          & $-6.6$  \\
+  & Chain $+$ patch & 9.9           & $-8.8$  \\
+\addlinespace
+\multirow{3}{*}{Cabinet}
+  & Baseline        & \textbf{51.6} & --      \\
+  & Chain keep      & 45.1          & $-6.5$  \\
+  & Chain replace   & 26.4          & $-25.2$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Per-object success rate for the 15 obstacle meshes (91-episode subset), in descending order. These
+meshes differ in both shape and appearance. $^\dagger$ internal mesh label; canonical object name to be
+confirmed.}
+\label{tab:mesh}
+\begin{tabular}{lc@{\hskip 1.5em}lc}
+\toprule
+Obstacle & SR (\%) & Obstacle & SR (\%) \\
+\midrule
+Cabinet           & \textbf{51.6} & Bag             & 31.9 \\
+Bookshelf         & 48.4          & Stool           & 30.8 \\
+Printer$^\dagger$ & 46.2          & Fabric cube     & 28.6 \\
+Umbrella          & 45.1          & Bin             & 26.4 \\
+Armchair          & 44.0          & Chair$^\dagger$ & 25.3 \\
+Bottle            & 42.9          & Bicycle         & 12.1 \\
+Plant             & 39.6          & Sofa            & \textbf{3.3} \\
+Chair             & 35.2          &                 &      \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Planner--Policy Fusion Analysis}\label{sec:fusion}
+We compare each intervention to its own appearance-condition baseline (Table~\ref{tab:fusion}). For a mid-gray
+box (baseline 18.7\%) a VLM corrector reaches 16.5\%, a sub-instruction chain (chain-keep) 12.1\%, and a chain
+with patching 9.9\%; for a cabinet mesh (baseline 51.6\%) chain-keep reaches 45.1\% and chain-replace 26.4\%.
+In both conditions every intervention falls below its baseline. The black box is the exception: its baseline
+(7.7\%) is the lowest of all appearances, and there a static instruction prefix (G3-C, 14.3\%), an escape
+detector (BEACON, 12.1\%), and their combination (9.9\%) exceed it, while all remain far below obstacle-free
+performance. We therefore state the result per condition: the interventions we evaluate do not improve over the
+matched-condition baseline, except on the lowest-baseline black box, where the baseline is near the floor.
+
+\subsection{Obstacle Appearance and Object Type}\label{sec:appearance}
+Obstacle appearance strongly affects success. Recoloring the same box---holding geometry, placement, and
+traversability fixed---raises success from 7.7\% (black) to 18.7\% (mid-gray), a significant difference (exact
+McNemar, paired $n{=}91$, $p{=}0.0063$; Table~\ref{tab:appear} and Fig.~\ref{fig:appear-rgb}). Because only
+color changes, this difference reflects appearance rather than the physical difficulty of the detour.
+Replacing the box with 15 real-object meshes spans 3.3\%--51.6\% (Table~\ref{tab:mesh} and
+Fig.~\ref{fig:meshimg}); these meshes differ in both shape and appearance, so this range reflects overall
+sensitivity to obstacle type rather than appearance in isolation. A light-gray condition (12.1\%) is not yet
+verified against its source run and is omitted here to avoid presenting it as an established result.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.24\linewidth]{figures/appear_bright64.jpg}\hfill
+\includegraphics[width=0.24\linewidth]{figures/appear_bright96.jpg}\hfill
+\includegraphics[width=0.24\linewidth]{figures/appear_bright160.jpg}\hfill
+\includegraphics[width=0.24\linewidth]{figures/appear_bright200.jpg}
+\caption{RGB observations of the inserted obstacle at increasing illustrative brightness levels (left:
+darkest; right: lightest), same episode and geometry. These panels illustrate the appearance manipulation
+qualitatively; they are not tied to the specific quantitative conditions of Table~\ref{tab:appear}, and the
+lightest panel is not associated with the unverified light-gray success rate.}
+\label{fig:appear-rgb}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.188\linewidth]{figures/mesh_sofa.jpg}\hfill
+\includegraphics[width=0.188\linewidth]{figures/mesh_plant.jpg}\hfill
+\includegraphics[width=0.188\linewidth]{figures/mesh_umbrella.jpg}\hfill
+\includegraphics[width=0.188\linewidth]{figures/mesh_bottle.jpg}\hfill
+\includegraphics[width=0.188\linewidth]{figures/mesh_cabinet.jpg}\\[2pt]
+{\footnotesize\makebox[0.188\linewidth]{Sofa}\hfill\makebox[0.188\linewidth]{Plant}\hfill
+\makebox[0.188\linewidth]{Umbrella}\hfill\makebox[0.188\linewidth]{Bottle}\hfill
+\makebox[0.188\linewidth]{Cabinet}}
+\caption{Representative qualitative examples of real-object obstacle meshes inserted along the reference path
+(one RGB observation per object, cropped to the agent's view; object names below each panel). These panels are
+illustrative; per-object success rates for all 15 meshes are reported in Table~\ref{tab:mesh}.}
+\label{fig:meshimg}
+\end{figure}
+
+\subsection{Failure Case Analysis}
+Qualitative inspection reveals cases of premature, voluntary termination: the agent stops early, far from the
+goal, rather than colliding (Fig.~\ref{fig:qual}; in one episode it stops after 49 steps where a successful run
+takes 181). These observations suggest limitations in semantic grounding. However, the relative prevalence of
+different failure modes and their underlying causes require further investigation.
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[resultaxis,width=0.92\linewidth,height=4.3cm,axis equal image,
+  xlabel={$x$ (m)},ylabel={$z$ (m)},
+  legend style={font=\footnotesize,at={(0.5,-0.42)},anchor=north,legend columns=3,draw=cText!30}]
+\input{figures/traj_coords.tex}
+\end{axis}
+\end{tikzpicture}\\[6pt]
+\includegraphics[width=0.235\linewidth]{figures/fail_1.jpg}\hfill
+\includegraphics[width=0.235\linewidth]{figures/fail_2.jpg}\hfill
+\includegraphics[width=0.235\linewidth]{figures/fail_3.jpg}\hfill
+\includegraphics[width=0.235\linewidth]{figures/fail_4.jpg}\\[2pt]
+{\footnotesize\makebox[0.235\linewidth]{Initial}\hfill\makebox[0.235\linewidth]{En route}\hfill
+\makebox[0.235\linewidth]{Near obstacle}\hfill\makebox[0.235\linewidth]{Premature STOP}}
+\caption{Qualitative navigation analysis. \textbf{(a)} Coordinate-based top-down trajectories for a
+representative episode from logged agent positions (no floor map overlaid): obstacle-free the policy reaches
+the goal (solid blue), while with the obstacle inserted it stops early in the wrong location (dashed red);
+Start, Goal, Obstacle, and STOP are marked, with $x$ and $z$ drawn at equal scale. \textbf{(b)} RGB
+observations from a representative obstacle-failure episode: initial view, en route, near the obstacle, and
+premature STOP far from the goal (SPL${=}0$).}
+\label{fig:qual}
+\end{figure}
+
+% =====================================================================
+\section{Conclusion}
+For RGB-only vision-language navigation under environmental change, obstacle appearance strongly affects
+success: recoloring the obstacle alone moves success from 7.7\% to 18.7\% ($p{=}0.0063$), and different object
+meshes span 3.3\% to 51.6\%. The planning-level interventions we evaluate do not overcome this within a fixed
+appearance condition, improving only on the lowest-baseline black box. These findings motivate perceptually
+grounded subgoal revision, which generates subgoals from the current observation rather than from a
+precomputed instruction segmentation.
+
+\subsection{Limitations and Future Work}
+Our evidence uses a single box or mesh along R2R val\_unseen routes on a 91-episode subset with one RGB-only
+policy, and may not transfer to other policies, obstacles, or datasets. Only two appearance conditions (black
+and mid-gray) are verified, so we do not characterize the full appearance--success relationship; the exact
+mesh set and canonical object names, the complete fusion grid, and aggregate wrong-room and detour-compliance
+rates also remain to be confirmed. The dynamic subgoal revision loop (Section~\ref{sec:dynamic}) is implemented
+but not yet evaluated: completing it requires connecting the detector, running longer episodes to exercise the
+verifier and re-planning, and comparing against static and oracle variants. We therefore make no performance
+claim for it.
+
+% =====================================================================
+\appendices
+\section{Implementation Details}
+The policy is the NaVILA vision-language-action model (an 8B backbone) served over an action interface with
+frozen weights. The planner follows InstructNav's DCoN in a text-only form, excluding its value-map and
+privileged-pose components; the landmark verifier is a vision-language model queried on the current image.
+Obstacles are inserted in Habitat~\cite{habitat} with navmesh recomputation. Success is counted within 3.0~m
+of the goal; detour ratio (obstructed shortest-path length over the original) lies in $[1.05,3.0]$.
+
+\section{Extended Setup}
+The 500-episode set comprises 91 prior and 409 new episodes over 11 scenes; the 91-episode obstacle subset
+retains episodes in which the inserted box blocks the reference path. Per-condition success rates are computed
+over this subset. Random seeds are taken from the evaluation configuration.
+
+% =====================================================================
+\balance
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+\end{document}
